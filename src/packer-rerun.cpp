@@ -1,275 +1,216 @@
-// Includes necessary to the project
-#include <iostream>
-#include <string>
+// Frant-Packer backend — single-buffer writer (alternative implementation).
+//
+// Functionally identical to packer.cpp, but allocates the entire padding
+// region in one buffer and writes it in a single call rather than streaming
+// it in chunks. Maintained separately as an alternative backend.
+//
+// Protocol (one command per line):
+//   exe <path>     select the source executable
+//   export <dir>   select the output directory
+//   size <bytes>   set the number of padding bytes (1 .. 1 GB)
+//   start          copy the executable and append the padding
+//   stop           no-op acknowledgement
+//   exit           terminate the backend
+
 #include <windows.h>
-#include <fstream>
-#include <vector>
+
 #include <cstdint>
-#include <cstring> 
-
-
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <new>
+#include <string>
+#include <vector>
 
 using namespace std;
 
-// Function Prototypes
-void setExe(const string& path);    // Function that sets the EXE through GUI.py
-bool PackExe(const string& path); // Function that Packs the EXE
-void setExport(const string& path); // Used to export the EXE
-DWORD SizeAlign(DWORD size, DWORD alignment);
+namespace {
 
+constexpr uint64_t MAX_PACK_SIZE = 1024ULL * 1024ULL * 1024ULL; // 1 GB
 
+string   exeTarget;    // selected source executable
+string   exportTarget; // selected output directory
+uint64_t packSize = 0; // requested padding size, in bytes
 
-
-// Needed Variables.
-string exeTarget;       // Selected EXE path
-uint64_t packSize = 0;  // Requested pack size
-string exportTarget;    // Selected export directory
-
-
-// A function that helps to align the offsets accordingly to the PE specs.
-DWORD SizeAlign(DWORD size, DWORD alignment) {
-    if (alignment == 0) return size; // Avoid division by zero
-    if (size % alignment == 0) return size; // Already aligned
-    return ((size / alignment) + 1) * alignment; // Align to next boundary
-
+// Returns the file-name component of a path.
+string fileNameOf(const string& path) {
+    size_t slash = path.find_last_of("\\/");
+    return (slash == string::npos) ? path : path.substr(slash + 1);
 }
 
-
-// Sets the EXE through
-void setExe(const string& path) {
-    exeTarget = path;
-
-    cout << "Selected EXE: " << exeTarget << endl;
-
+// Joins a directory and a file name with a backslash.
+string joinPath(string dir, const string& name) {
+    if (!dir.empty() && dir.back() != '\\' && dir.back() != '/') {
+        dir += '\\';
+    }
+    return dir + name;
 }
 
+// Verifies that an open file begins with a valid PE image.
+bool isValidPe(fstream& file) {
+    IMAGE_DOS_HEADER dos;
+    file.seekg(0, ios::beg);
+    file.read(reinterpret_cast<char*>(&dos), sizeof(dos));
 
-// Function that packs the EXE with X bytes
-bool PackExe(const string& path) {
+    if (!file || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        cout << "[ERR] INVALID DOS HEADER (MZ SIGNATURE MISSING)..." << endl;
+        return false;
+    }
 
-    // Copy the selected EXE to the export directory.
+    IMAGE_NT_HEADERS nt;
+    file.seekg(dos.e_lfanew, ios::beg);
+    file.read(reinterpret_cast<char*>(&nt), sizeof(nt));
+
+    if (!file || nt.Signature != IMAGE_NT_SIGNATURE) {
+        cout << "[ERR] INVALID PE FILE..." << endl;
+        return false;
+    }
+
+    if (nt.FileHeader.NumberOfSections == 0) {
+        cout << "[ERR] NO SECTIONS FOUND IN EXE..." << endl;
+        return false;
+    }
+
+    return true;
+}
+
+// Validates the current selection before any file is touched.
+bool validateSelection() {
+    if (exeTarget.empty()) {
+        cout << "[ERR] EXE HAS NOT BEEN SPECIFIED..." << endl;
+        return false;
+    }
     if (exportTarget.empty()) {
         cout << "[ERR] EXPORT LOCATION HAS NOT BEEN SPECIFIED..." << endl;
         return false;
+    }
+    if (packSize == 0) {
+        cout << "[ERR] PACK SIZE HAS NOT BEEN SPECIFIED..." << endl;
+        return false;
+    }
+    if (packSize > MAX_PACK_SIZE) {
+        cout << "[ERR] PACK SIZE CANNOT EXCEED 1 GB..." << endl;
+        return false;
+    }
+    return true;
+}
 
+// Appends packSize bytes to the end of the file in a single write.
+bool appendPadding(fstream& file) {
+    vector<uint8_t> buffer;
+    try {
+        buffer.assign(static_cast<size_t>(packSize), 0);
+    } catch (const bad_alloc&) {
+        cout << "[ERR] COULD NOT ALLOCATE " << packSize << " BYTES..." << endl;
+        return false;
     }
 
-    size_t slash = exeTarget.find_last_of("\\/"); // Find the filename separator
-
-    string fileName = (slash == string::npos) ? exeTarget : exeTarget.substr(slash + 1);
-
-    string destination = exportTarget; // Build the output path
-
-    if (!destination.empty() && destination.back() != '\\' && destination.back() != '/') {
-        destination += '\\';
+    // Record the requested size at the start of the padding region.
+    if (sizeof(packSize) <= buffer.size()) {
+        memcpy(buffer.data(), &packSize, sizeof(packSize));
     }
 
-    destination += fileName;
+    file.write(reinterpret_cast<const char*>(buffer.data()),
+               static_cast<streamsize>(buffer.size()));
 
-    // Create the exported copy before modifying it.
+    if (!file) {
+        cout << "[ERR] FAILED TO WRITE PACK DATA..." << endl;
+        return false;
+    }
+
+    return true;
+}
+
+// Copies the selected executable and appends the padding bytes.
+bool packExe() {
+    if (!validateSelection()) {
+        return false;
+    }
+
+    string destination = joinPath(exportTarget, fileNameOf(exeTarget));
+
     if (!CopyFileA(exeTarget.c_str(), destination.c_str(), FALSE)) {
         cout << "[ERR] COULD NOT COPY EXE..." << endl;
         cout << "[ERR] Windows error: " << GetLastError() << endl;
         return false;
-
     }
 
     cout << "[SUCCESS] EXE COPIED TO: " << destination << endl;
-
-    if (path.empty()) {
-        cout << "[ERR] EXE HAS NOT BEEN SPECIFIED..." << endl;
-        return false;
-
-    }
-
-    if (packSize == 0) {
-        cout << "[ERR] PACK SIZE HAS NOT BEEN SPECIFIED..." << endl;
-        return false;
-
-    }
-
-    if (packSize > 1024ULL * 1024ULL * 1024ULL) {
-        cout << "[ERR] PACK SIZE CANNOT EXCEED 1 GB..." << endl;
-        return false;
-
-    }
-
-    // Check that the exported copy exists.
-    if (GetFileAttributesA(destination.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        cout << "[ERR] FILE DOES NOT EXIST..." << endl;
-        return false;
-
-    }
-
-    
     cout << "Starting Packing bytes To: " << destination << endl;
-
     cout << "[INFO] Requested pack size: " << packSize << " bytes." << endl;
-    
-    // Opens file in bin R+W
+
     fstream file(destination, ios::in | ios::out | ios::binary);
-    
     if (!file.is_open()) {
         cerr << "[ERR] COULD NOT OPEN " << destination << endl;
         return false;
-
     }
 
-    // DOS header verification
-    IMAGE_DOS_HEADER DOSheader;
-    file.read(reinterpret_cast<char*>(&DOSheader), sizeof(IMAGE_DOS_HEADER));
-
-    // Check for the MZ signature.
-    if (DOSheader.e_magic != IMAGE_DOS_SIGNATURE) {
-        cout << "[ERR] INVALID DOS HEADER (MZ SIGNATURE MISSING)..." << endl;
+    if (!isValidPe(file)) {
         return false;
-
-    }
-    
-
-    // Jmp and read NT headers (PE signa +  File/Opt headers)
-    file.seekg(DOSheader.e_lfanew, ios::beg);
-    IMAGE_NT_HEADERS NTheaders;
-    file.read(reinterpret_cast<char*>(&NTheaders), sizeof(IMAGE_NT_HEADERS));
-
-    // Check for the PE signature.
-    if (NTheaders.Signature != IMAGE_NT_SIGNATURE) {
-        cout << "[ERR] INVALID PE FILE..." << endl;
-        return false;
-        
     }
 
-    // Get number of sections
-    int numSections = NTheaders.FileHeader.NumberOfSections;
-    if (numSections == 0) {
-        cout << "[ERR] NO SECTIONS FOUND IN EXE..." << endl;
-        return false;
-
-    }
-
-    // Calculate section headers offset
-    DWORD sectionHeaderOffset = DOSheader.e_lfanew + sizeof(IMAGE_NT_HEADERS);
-
-    // Jmp to the last section header
-    file.seekg(sectionHeaderOffset + (sizeof(IMAGE_SECTION_HEADER) * (numSections - 1)), ios::beg);
-    IMAGE_SECTION_HEADER lastSection;
-    file.read(reinterpret_cast<char*>(&lastSection), sizeof(IMAGE_SECTION_HEADER));
-
-    // Move to the actual end of the file.
-    // The existing PE data is left unchanged.
     file.clear();
     file.seekp(0, ios::end);
-
     if (!file) {
         cout << "[ERR] COULD NOT SEEK TO END OF FILE..." << endl;
-        file.close();
         return false;
     }
 
-    cout << "[SUCCESS] Ready to pack "<< packSize << " bytes." << endl;
+    cout << "[SUCCESS] Ready to pack " << packSize << " bytes." << endl;
 
-    // Using mem copy, copies said byte sizes into the buffer
-    vector<uint8_t> packet(packSize, 0);
-
-    // Store the pack size at the start of the buffer.
-    if (sizeof(packSize) <= packSize) {
-        memcpy(packet.data(), &packSize, sizeof(packSize));
-
-    }
-
-    cout << "[SUCCESS] WROTE " << packSize << " To " << destination << endl;
-
-    // Write the generated bytes to the end of the exported EXE.
-    file.write(reinterpret_cast<const char*>(packet.data()), packet.size());
-
-    if (!file) {
-        cout << "[ERR] FAILED TO WRITE PACK DATA..." << endl;
-        file.close();
+    if (!appendPadding(file)) {
         return false;
     }
 
+    file.flush();
     file.close();
 
+    cout << "[SUCCESS] WROTE " << packSize << " To " << destination << endl;
     return true;
-
 }
 
+// Parses and applies a "size <bytes>" command.
+void setSize(const string& value) {
+    try {
+        packSize = stoull(value);
+    } catch (...) {
+        cout << "[ERR] Invalid size." << endl;
+        packSize = 0;
+        return;
+    }
 
-void setExport(const string& path) {
-    exportTarget = path; // Store the export directory
-
-    cout << "Export location: " << exportTarget << endl;
+    if (packSize == 0) {
+        cout << "[ERR] Pack size cannot be 0 bytes." << endl;
+    } else if (packSize > MAX_PACK_SIZE) {
+        cout << "[ERR] Maximum size is 1 GB." << endl;
+        packSize = 0;
+    } else {
+        cout << "[SUCCESS] Size set to " << packSize << " bytes." << endl;
+    }
 }
 
-
-
-
-
-
-
+} // namespace
 
 int main() {
     string command;
 
-    // Read commands continuously from GUI.py.
+    // Process commands from the GUI.
     while (getline(cin, command)) {
         if (command.rfind("exe ", 0) == 0) {
-            setExe(command.substr(4));
-
-        }
-
-        else if (command.rfind("size ", 0) == 0) {
-            try {
-                // Convert the requested size from text to a number.
-                packSize = stoull(command.substr(5));
-
-                if (packSize > 1024ULL * 1024ULL * 1024ULL) {
-                    cout << "[ERR] Maximum size is 1 GB." << endl;
-                    packSize = 0;
-
-                }
-
-                else if (packSize == 0) {
-                    cout << "[ERR] Pack size cannot be 0 bytes." << endl;
-                    packSize = 0;
-
-                }
-
-                else {
-                    cout << "[SUCCESS] Size set to " << packSize << " bytes." << endl;
-
-                }
-
-            }
-
-            catch (...) {
-                // Invalid numeric input.
-                cout << "[ERR] Invalid size." << endl;
-                packSize = 0;
-
-            }
-
-        }
-
-        else if (command == "start") {
-            PackExe(exeTarget);
-
-        }
-
-        else if (command == "stop") {
+            exeTarget = command.substr(4);
+            cout << "Selected EXE: " << exeTarget << endl;
+        } else if (command.rfind("export ", 0) == 0) {
+            exportTarget = command.substr(7);
+            cout << "Export location: " << exportTarget << endl;
+        } else if (command.rfind("size ", 0) == 0) {
+            setSize(command.substr(5));
+        } else if (command == "start") {
+            packExe();
+        } else if (command == "stop") {
             cout << "C++ backend stopped" << endl;
-
-        }
-
-        else if (command == "exit") {
+        } else if (command == "exit") {
             break;
-
         }
-        else if (command.rfind("export ", 0) == 0) {
-            setExport(command.substr(7));
-
-        }
-
     }
 
     return 0;

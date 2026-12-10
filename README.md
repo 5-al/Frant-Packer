@@ -129,4 +129,6 @@ The project is intended to maintain a minimal, understandable structure while ke
 
 *"El Psy Kongroo."*
 
+*"Damn you, Einstein!"*
+
 </div>
